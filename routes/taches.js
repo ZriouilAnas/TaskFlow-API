@@ -5,15 +5,53 @@ const fs = require("fs");
 const multer = require("multer");
 const db = require("../db");
 const { diffuser } = require("../websocket");
+const { verifierToken } = require("../middlewares/auth");
+
+// Toutes les routes ci-dessous exigent un token valide
+router.use(verifierToken);
+
+function idValide(valeur) {
+    const id = Number(valeur);
+    return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function versNombreOuNull(valeur) {
+    if (valeur === undefined || valeur === null) {
+        return null;
+    }
+    if (typeof valeur === "string" && valeur.trim() === "") {
+        return null;
+    }
+    const nombre = Number(valeur);
+    return Number.isFinite(nombre) ? nombre : null;
+}
+
+function versBooleen(valeur) {
+    return valeur === true || valeur === 1 || valeur === "1" || valeur === "true" ? 1 : 0;
+}
+
+// Vérifie que la tâche existe ET appartient à l'utilisateur connecté
+function verifierProprietaire(id, userId, callback) {
+    db.query(
+        "SELECT id FROM taches WHERE id = ? AND utilisateur_id = ?",
+        [id, userId],
+        (err, results) => {
+            if (err) {
+                return callback(err, false);
+            }
+            callback(null, results.length > 0);
+        }
+    );
+}
 
 function diffuserTache(id, typeEvenement) {
     const sql = `
-        SELECT 
+        SELECT
             taches.*,
             taches.photo AS photo_url,
             categories.nom AS categorie
         FROM taches
-        INNER JOIN categories 
+        INNER JOIN categories
             ON taches.categorie_id = categories.id
         WHERE taches.id = ?
     `;
@@ -54,69 +92,73 @@ const upload = multer({
     }
 });
 
-// GET - Liste de toutes les tâches
+// GET - Liste des tâches de l'utilisateur connecté
 router.get("/", (req, res) => {
     const sql = `
-  SELECT 
-    taches.*,
-    categories.nom AS categorie
-  FROM taches
-  INNER JOIN categories 
-    ON taches.categorie_id = categories.id
-`;
+        SELECT
+            taches.*,
+            categories.nom AS categorie
+        FROM taches
+        INNER JOIN categories
+            ON taches.categorie_id = categories.id
+        WHERE taches.utilisateur_id = ?
+    `;
 
-    db.query(sql, (err, results) => {
+    db.query(sql, [req.userId], (err, results) => {
         if (err) {
             return res.status(500).json({ error: err.message });
         }
-
         res.status(200).json(results);
     });
 });
 
-// GET - Détail d'une tâche
+// GET - Détail d'une tâche de l'utilisateur connecté
 router.get("/:id", (req, res) => {
-    const { id } = req.params;
-    const sql = "SELECT * FROM taches WHERE id = ?";
+    const id = idValide(req.params.id);
+    if (!id) {
+        return res.status(400).json({ message: "Identifiant invalide" });
+    }
 
-    db.query(sql, [id], (err, results) => {
+    const sql = "SELECT * FROM taches WHERE id = ? AND utilisateur_id = ?";
+
+    db.query(sql, [id, req.userId], (err, results) => {
         if (err) {
             return res.status(500).json({ error: err.message });
         }
-
         if (results.length === 0) {
             return res.status(404).json({ message: "Tâche introuvable" });
         }
-
         res.status(200).json(results[0]);
     });
 });
 
-function versNombreOuNull(valeur) {
-    if (valeur === undefined || valeur === null) {
-        return null;
-    }
-    if (typeof valeur === "string" && valeur.trim() === "") {
-        return null;
-    }
-    const nombre = Number(valeur);
-    return Number.isFinite(nombre) ? nombre : null;
-}
-
-// POST - Ajouter une tâche
+// POST - Ajouter une tâche (le propriétaire vient du token, pas du body)
 router.post("/", (req, res) => {
-    const { titre, description, terminee, utilisateur_id, categorie_id, priorite, latitude, longitude, adresse, address } = req.body;
+    const { titre, description, terminee, categorie_id, priorite, latitude, longitude, adresse, address } = req.body;
 
-    const sql = "INSERT INTO taches (titre, description, terminee, utilisateur_id, categorie_id, priorite, latitude, longitude, address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    if (typeof titre !== "string" || !titre.trim()) {
+        return res.status(400).json({ message: "Le titre est requis" });
+    }
+
+    const categorie = idValide(categorie_id);
+    if (!categorie) {
+        return res.status(400).json({ message: "Catégorie invalide" });
+    }
+
+    const sql = `
+        INSERT INTO taches
+            (titre, description, terminee, utilisateur_id, categorie_id, priorite, latitude, longitude, address)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `;
 
     db.query(
         sql,
         [
-            titre,
-            description,
-            terminee || 0,
-            utilisateur_id || 1,
-            categorie_id,
+            titre.trim(),
+            description ?? null,
+            versBooleen(terminee),
+            req.userId,
+            categorie,
             priorite || "normale",
             versNombreOuNull(latitude),
             versNombreOuNull(longitude),
@@ -137,24 +179,64 @@ router.post("/", (req, res) => {
     );
 });
 
-// PUT - Modifier une tâche
+// PUT - Modifier une tâche (seuls les champs fournis sont mis à jour)
 router.put("/:id", (req, res) => {
-    const { id } = req.params;
-    const { titre, description, terminee, categorie_id, priorite, latitude, longitude, address , photo } = req.body;
+    const id = idValide(req.params.id);
+    if (!id) {
+        return res.status(400).json({ message: "Identifiant invalide" });
+    }
 
-    const sql = "UPDATE taches SET titre = ?, description = ?, terminee = ?, categorie_id = ?, priorite = ?, latitude = ?, longitude = ?, address = ?, photo = ? WHERE id = ?";
+    const { titre, description, terminee, categorie_id, priorite, latitude, longitude, address } = req.body;
 
-    const lat = versNombreOuNull(latitude);
-    const lon = versNombreOuNull(longitude);
-    const adresseNormalisee = address === "" ? null : (address ?? null);
-    const photoNormalisee = photo === "" ? null : (photo ?? null);
+    const champs = [];
+    const valeurs = [];
+    const ajouter = (colonne, valeur) => {
+        champs.push(`${colonne} = ?`);
+        valeurs.push(valeur);
+    };
 
-    db.query(sql, [titre, description, terminee, categorie_id, priorite, lat, lon, adresseNormalisee, photoNormalisee, id], (err, result) => {
+    if (titre !== undefined) {
+        if (typeof titre !== "string" || !titre.trim()) {
+            return res.status(400).json({ message: "Titre invalide" });
+        }
+        ajouter("titre", titre.trim());
+    }
+    if (description !== undefined) {
+        ajouter("description", description ?? null);
+    }
+    if (terminee !== undefined) {
+        ajouter("terminee", versBooleen(terminee));
+    }
+    if (categorie_id !== undefined) {
+        const categorie = idValide(categorie_id);
+        if (!categorie) {
+            return res.status(400).json({ message: "Catégorie invalide" });
+        }
+        ajouter("categorie_id", categorie);
+    }
+    if (priorite !== undefined) {
+        ajouter("priorite", priorite || "normale");
+    }
+    if (latitude !== undefined) {
+        ajouter("latitude", versNombreOuNull(latitude));
+    }
+    if (longitude !== undefined) {
+        ajouter("longitude", versNombreOuNull(longitude));
+    }
+    if (address !== undefined) {
+        ajouter("address", address === "" ? null : address ?? null);
+    }
+
+    if (champs.length === 0) {
+        return res.status(400).json({ message: "Aucun champ modifiable fourni" });
+    }
+
+    const sql = `UPDATE taches SET ${champs.join(", ")} WHERE id = ? AND utilisateur_id = ?`;
+
+    db.query(sql, [...valeurs, id, req.userId], (err, result) => {
         if (err) {
-            console.log(req.body);
-            console.error("Erreur SQL :", err);
+            console.error("Erreur SQL :", err.message);
             return res.status(500).json({ error: err.message });
-            
         }
 
         if (result.affectedRows === 0) {
@@ -167,12 +249,16 @@ router.put("/:id", (req, res) => {
     });
 });
 
-// DELETE - Supprimer une tâche
+// DELETE - Supprimer une tâche de l'utilisateur connecté
 router.delete("/:id", (req, res) => {
-    const { id } = req.params;
-    const sql = "DELETE FROM taches WHERE id = ?";
+    const id = idValide(req.params.id);
+    if (!id) {
+        return res.status(400).json({ message: "Identifiant invalide" });
+    }
 
-    db.query(sql, [id], (err, result) => {
+    const sql = "DELETE FROM taches WHERE id = ? AND utilisateur_id = ?";
+
+    db.query(sql, [id, req.userId], (err, result) => {
         if (err) {
             return res.status(500).json({ error: err.message });
         }
@@ -181,44 +267,55 @@ router.delete("/:id", (req, res) => {
             return res.status(404).json({ message: "Tâche introuvable" });
         }
 
-        diffuser("tache_supprimee", { id: Number(id) });
+        diffuser("tache_supprimee", { id });
 
         res.status(200).json({ message: "Tâche supprimée avec succès" });
     });
 });
 
-
-
-// POST - Ajouter une photo à une tâche
+// POST - Ajouter une photo à une tâche (propriété vérifiée avant l'enregistrement du fichier)
 router.post("/:id/photo", (req, res) => {
-    upload.single("photo")(req, res, (err) => {
+    const id = idValide(req.params.id);
+    if (!id) {
+        return res.status(400).json({ message: "Identifiant invalide" });
+    }
+
+    verifierProprietaire(id, req.userId, (err, estProprietaire) => {
         if (err) {
-            return res.status(400).json({ error: err.message });
+            return res.status(500).json({ error: err.message });
+        }
+        if (!estProprietaire) {
+            return res.status(404).json({ message: "Tâche introuvable" });
         }
 
-        if (!req.file) {
-            return res.status(400).json({ message: "Aucune image envoyée" });
-        }
-
-        const { id } = req.params;
-        const photo_url = `/uploads/${req.file.filename}`;
-        const sql = "UPDATE taches SET photo = ? WHERE id = ?";
-
-        db.query(sql, [photo_url, id], (dbErr, result) => {
-            if (dbErr) {
-                return res.status(500).json({ error: dbErr.message });
+        upload.single("photo")(req, res, (uploadErr) => {
+            if (uploadErr) {
+                return res.status(400).json({ error: uploadErr.message });
+            }
+            if (!req.file) {
+                return res.status(400).json({ message: "Aucune image envoyée" });
             }
 
-            if (result.affectedRows === 0) {
-                fs.unlink(req.file.path, () => {});
-                return res.status(404).json({ message: "Tâche introuvable" });
-            }
+            const photo_url = `/uploads/${req.file.filename}`;
+            const sql = "UPDATE taches SET photo = ? WHERE id = ? AND utilisateur_id = ?";
 
-            diffuserTache(id, "tache_modifiee");
+            db.query(sql, [photo_url, id, req.userId], (dbErr, result) => {
+                if (dbErr) {
+                    fs.unlink(req.file.path, () => {});
+                    return res.status(500).json({ error: dbErr.message });
+                }
 
-            res.status(200).json({
-                message: "Photo ajoutée avec succès",
-                photo_url
+                if (result.affectedRows === 0) {
+                    fs.unlink(req.file.path, () => {});
+                    return res.status(404).json({ message: "Tâche introuvable" });
+                }
+
+                diffuserTache(id, "tache_modifiee");
+
+                res.status(200).json({
+                    message: "Photo ajoutée avec succès",
+                    photo_url
+                });
             });
         });
     });

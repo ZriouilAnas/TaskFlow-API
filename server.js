@@ -10,6 +10,7 @@ const PORT = process.env.PORT || 3000;
 
 const tachesRoutes = require("./routes/taches");
 const categoriesRoutes = require("./routes/categories");
+const authRoutes = require('./routes/auth');
 
 app.use(cors());
 app.use(express.json());
@@ -17,6 +18,8 @@ app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 app.use("/api/taches", tachesRoutes);
 app.use("/api/categories", categoriesRoutes);
+app.use('/api', authRoutes);
+
 
 const server = http.createServer(app);
 initWebSocket(server);
