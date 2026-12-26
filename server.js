@@ -18,7 +18,7 @@ app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 app.use("/api/taches", tachesRoutes);
 app.use("/api/categories", categoriesRoutes);
-app.use('/api', authRoutes);
+app.use('/api/auth', authRoutes);
 
 
 const server = http.createServer(app);
